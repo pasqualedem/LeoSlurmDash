@@ -1,10 +1,13 @@
-# app.py
 import streamlit as st
 import pandas as pd
-from slurm_utils import sacct_df, compute_per_job, build_timeseries, CUR_PROJ
+from leodash.slurm_utils import sacct_df, compute_per_job, build_timeseries, CUR_PROJ
 
 st.set_page_config(page_title="Billing & Usage Explorer", layout="wide")
 st.title("Billing & Usage Explorer")
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_sacct(accounts: tuple[str, ...], start: str, end: str) -> pd.DataFrame:
+    return sacct_df(list(accounts), start, end, allusers=True)
 
 with st.sidebar:
     st.header("Query")
@@ -23,25 +26,44 @@ with st.sidebar:
 
     run_btn = st.button("Run", type="primary")
 
-if not run_btn:
+# st.button is True only in the rerun right after the click: remember the query
+# so that interacting with widgets in the tabs below doesn't wipe the results.
+if run_btn:
+    st.session_state["billing_query"] = dict(
+        accounts=tuple(a.strip() for a in accounts.split(",") if a.strip()),
+        start=start, end=end, period=period,
+        excl=frozenset(p.strip() for p in exclude_parts.split(",") if p.strip()),
+        cpu_slot=max(1, cpus_per_node // slots_per_node),
+        mem_slot=max(1, mem_gb_per_node // slots_per_node),
+        gpu_slot=max(1, gpus_per_node // slots_per_node),
+        slot_unit=slot_unit,
+    )
+
+q = st.session_state.get("billing_query")
+if q is None:
     st.info("Set parameters in the sidebar and click **Run**.")
     st.stop()
+if not q["accounts"]:
+    st.error("Enter at least one account.")
+    st.stop()
+period = q["period"]
 
-acc_list = [a.strip() for a in accounts.split(",") if a.strip()]
-excl = set([p.strip() for p in exclude_parts.split(",") if p.strip()])
-cpu_slot = max(1, cpus_per_node // slots_per_node)
-mem_slot = max(1, mem_gb_per_node // slots_per_node)
-gpu_slot = max(1, gpus_per_node // slots_per_node)
-
-with st.spinner("Fetching from sacct..."):
-    raw = sacct_df(acc_list, start, end, allusers=True)
+try:
+    with st.spinner("Fetching from sacct..."):
+        raw = cached_sacct(q["accounts"], q["start"], q["end"])
+except Exception as e:
+    st.error(f"sacct failed: {e}")
+    st.stop()
 
 if raw.empty:
     st.warning("No sacct rows returned.")
     st.stop()
 
 with st.spinner("Computing usage..."):
-    per_job = compute_per_job(raw, cpu_slot, mem_slot, gpu_slot, slot_unit, excl)
+    per_job = compute_per_job(raw, q["cpu_slot"], q["mem_slot"], q["gpu_slot"], q["slot_unit"], set(q["excl"]))
+    if per_job.empty:
+        st.warning("No billable jobs in the selected range (after partition exclusions).")
+        st.stop()
     ts = build_timeseries(per_job, period)
 
 # KPIs
@@ -77,8 +99,7 @@ with tab_over:
             median_duration_h=lambda d: d["median_duration_h"].round(2),
             p95_duration_h=lambda d: d["p95_duration_h"].round(2),
             efficiency=lambda d: (d["efficiency"]*100).round(2)
-        ).rename(columns={"efficiency":"efficiency_%"}),
-        use_container_width=True, hide_index=True
+        ).rename(columns={"efficiency":"efficiency_%"}), hide_index=True
     )
     st.download_button("Download per-user CSV",
         per_user.to_csv(index=False).encode(), "per_user_summary.csv", "text/csv")
@@ -93,8 +114,8 @@ with tab_ts:
         tplot = ts[ts["user"].isin(keep)].copy()
         if not tplot.empty:
             pivot = tplot.pivot(index="period", columns="user", values="billed_hours").fillna(0.0).sort_index()
-            st.line_chart(pivot, use_container_width=True)
-            st.dataframe(tplot.sort_values(["period","user"]), use_container_width=True, hide_index=True)
+            st.line_chart(pivot)
+            st.dataframe(tplot.sort_values(["period","user"]), hide_index=True)
             st.download_button("Download time-series CSV",
                 tplot.to_csv(index=False).encode(), f"{period}_billed_hours_per_user.csv", "text/csv")
 
@@ -157,12 +178,11 @@ with tab_jobs:
                  "elapsed_raw_batch","billed_hours","cpu_only_hours","efficiency","duration_hours"]
     pj = per_job.copy()
     pj["efficiency"] = (pj["efficiency"]*100).round(2)
-    st.dataframe(pj[view_cols].rename(columns={"efficiency":"efficiency_%"}),
-                 use_container_width=True, hide_index=True)
+    st.dataframe(pj[view_cols].rename(columns={"efficiency":"efficiency_%"}), hide_index=True)
     st.download_button("Download per-job CSV",
         pj[view_cols].to_csv(index=False).encode(), "per_job.csv", "text/csv")
 
 with tab_raw:
-    st.dataframe(raw, use_container_width=True, hide_index=True)
+    st.dataframe(raw, hide_index=True)
     st.download_button("Download raw sacct CSV",
         raw.to_csv(index=False).encode(), "sacct_raw.csv", "text/csv")

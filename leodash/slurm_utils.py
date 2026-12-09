@@ -1,28 +1,32 @@
 # slurm_utils.py
 import io, re, subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Optional, Tuple, List
 import pandas as pd
 import os
 
 ALLOC_RE = re.compile(r'(?:^|,)(?P<k>[^=,]+)=(?P<v>[^,]+)')
 GPU_KEY_RE = re.compile(r'^gres\/gpu(?::[^=]+)?$')
-BATCH_SUFFIX_RE = re.compile(r'\.ba(tch)?$')
+BATCH_SUFFIX_RE = re.compile(r'\.ba(?:tch)?$')
 
 CUR_PROJ = os.environ.get("WORK", "/<Insert project name here>").split("/")[-1]
 
 def run_cmd(cmd: list[str]) -> str:
-    return subprocess.check_output(cmd, text=True)
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} exited with {res.returncode}: {res.stderr.strip()}")
+    return res.stdout
 
 def mem_to_gb(s: str) -> float:
+    """Convert a SLURM memory string to GB. A bare number is MB (SLURM's default unit)."""
     if not s: return 0.0
     m = re.match(r'^\s*([0-9.]+)\s*([A-Za-z]*)\s*$', s)
     if not m:
         try: return float(s)/1024.0
         except: return 0.0
     val = float(m.group(1)); unit = (m.group(2) or "").upper()
-    if unit in ("M","MB"): return val/1024.0
-    if unit in ("","G","GB"): return val
+    if unit in ("","M","MB"): return val/1024.0
+    if unit in ("G","GB"): return val
     if unit in ("T","TB"): return val*1024.0
     if unit.startswith("M"): return val/1024.0
     if unit.startswith("G"): return val
@@ -51,9 +55,11 @@ def parse_tres(alloctres: str) -> Tuple[float, float, float]:
     return cpu, mem_gb, gpu
 
 def parse_dt(s: str) -> Optional[datetime]:
+    # sacct prints cluster-local wall-clock time without offset: keep it naive so
+    # that day boundaries in split_job_into_days are local midnights.
     if not s: return None
-    try: return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
-    except: return None
+    try: return datetime.fromisoformat(s)
+    except ValueError: return None
 
 # ---------- sacct ----------
 def sacct_df(accounts: list[str], start: str, end: str, allusers: bool=True) -> pd.DataFrame:
@@ -100,12 +106,19 @@ def compute_per_job(df: pd.DataFrame,
     job_part = df[~df["jobid"].str.contains(r'\.')].groupby("base_id")["partition"].first() \
         .combine_first(df.groupby("base_id")["partition"].first()).fillna("")
 
+    # Elapsed/start/end come from the .batch step; jobs without one (salloc,
+    # direct srun) fall back to the top-level allocation row.
     batch = df[df["is_batch"]]
-    batch_elapsed = batch.groupby("base_id")["elapsed_raw"].apply(
-        lambda s: pd.to_numeric(s, errors="coerce").fillna(0).max()
-    )
-    batch_start = batch.groupby("base_id")["start_dt"].first()
-    batch_end   = batch.groupby("base_id")["end_dt"].first()
+    alloc = df[~df["jobid"].str.contains(r'\.')]
+    def _elapsed(rows: pd.DataFrame) -> pd.Series:
+        return rows.groupby("base_id")["elapsed_raw"].apply(
+            lambda s: pd.to_numeric(s, errors="coerce").fillna(0).max()
+        )
+    batch_elapsed = _elapsed(batch).combine_first(_elapsed(alloc))
+    batch_start = batch.groupby("base_id")["start_dt"].first() \
+        .combine_first(alloc.groupby("base_id")["start_dt"].first())
+    batch_end   = batch.groupby("base_id")["end_dt"].first() \
+        .combine_first(alloc.groupby("base_id")["end_dt"].first())
 
     agg = df.groupby("base_id").agg(cpu=("row_cpu","max"),
                                     mem_gb=("row_mem_gb","max"),
@@ -129,6 +142,9 @@ def compute_per_job(df: pd.DataFrame,
         return s
 
     per_job["elapsed_raw_batch"] = pd.to_numeric(per_job["elapsed_raw_batch"], errors="coerce").fillna(0.0)
+    # Jobs cancelled before starting have no runtime: nothing to bill.
+    per_job = per_job[per_job["elapsed_raw_batch"] > 0].copy()
+    if per_job.empty: return pd.DataFrame()
     per_job["slots"] = per_job.apply(slots, axis=1)
     per_job["billed_units"] = per_job["slots"] * float(slot_unit)
     per_job["billed_core_seconds"]   = per_job["elapsed_raw_batch"] * per_job["billed_units"]
@@ -149,7 +165,7 @@ def split_job_into_days(start_dt: Optional[datetime], end_dt: Optional[datetime]
     if not start_dt or not end_dt or end_dt <= start_dt: return []
     out = []; cur = start_dt
     while cur < end_dt:
-        nxt = datetime(cur.year, cur.month, cur.day, tzinfo=timezone.utc) + timedelta(days=1)
+        nxt = datetime(cur.year, cur.month, cur.day) + timedelta(days=1)
         seg_end = min(end_dt, nxt)
         out.append((pd.Timestamp(cur.date()), (seg_end - cur).total_seconds()))
         cur = seg_end

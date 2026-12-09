@@ -1,4 +1,4 @@
 .venv/
 build/
-leoslurmdash.egg-info/
-leodash/__pycache__/
+*.egg-info/
+__pycache__/

@@ -21,4 +21,6 @@ include = ["leodash*"]
 
 
 [project.scripts]
-app = "leodash.launch:launch"
+leoslurmdash = "leodash.launch:launch"
+leodash-connect = "leodash.connect:main"
+app = "leodash.launch:launch"  # deprecated alias, kept for backward compatibility
